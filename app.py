@@ -26,6 +26,7 @@ MODEL_VARIABLES = {
     "Temperature": {"key": "temp", "folder": "temperature", "prefix": "Temp", "column": "temp_C", "unit": "°C", "code": "00010"},
     "pH": {"key": "ph", "folder": "ph", "prefix": "pH", "column": "pH", "unit": "pH", "code": "00400"},
     "Salinity": {"key": "salinity", "folder": "salinity", "prefix": "Salinity", "column": "salinity_PSU", "unit": "PSU", "code": "90860"},
+    "Turbidity": {"key": "turbidity", "folder": "turbidity", "prefix": "Turbidity", "column": "turbidity_NTU", "unit": "NTU", "code": "63680"},
 }
 VARIABLES = {label: meta for label, meta in MODEL_VARIABLES.items() if meta["key"] != "salinity"}
 VALUE_COLUMNS = [meta["column"] for meta in MODEL_VARIABLES.values()]
@@ -588,7 +589,7 @@ def draw_forecast(history, forecast, hours, sources, tz=None):
     tz = tz or DISPLAY_TZ
     origin = forecast.origin.iloc[0]
     start, end = origin - pd.Timedelta(hours=hours), origin + pd.Timedelta(hours=24)
-    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=.075, subplot_titles=[f'{label} · {meta["unit"]}' for label, meta in VARIABLES.items()])
+    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=.075, subplot_titles=[f'{label} · {meta["unit"]}' for label, meta in VARIABLES.items()])
     has_corrections = forecast.station_correction.abs().gt(1e-9).any()
     legend_shown = set()
     for row, (label, meta) in enumerate(VARIABLES.items(), 1):
@@ -737,7 +738,7 @@ def main():
     st.markdown('<div class="station-id">' + html.escape(provider) + ' ' + html.escape(station) + '</div><div class="station-title">' + html.escape(name) + '</div>', unsafe_allow_html=True)
     st.caption(f"Latest hourly readings · {tz}")
     now = pd.Timestamp.now(tz="UTC")
-    for box, (label, meta) in zip(st.columns(3), VARIABLES.items()):
+    for box, (label, meta) in zip(st.columns(4), VARIABLES.items()):
         series = history[meta["column"]].dropna()
         with box:
             if series.empty:
