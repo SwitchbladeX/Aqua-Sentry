@@ -36,6 +36,7 @@ HIERARCHIES = {
     "do": "DO_VALIDATION_HIERARCHY.csv",
     "temp": "TEMP_VALIDATION_HIERARCHY.csv",
     "ph": "PH_VALIDATION_HIERARCHY.csv",
+    "turbidity": "TURBIDITY_VALIDATION_HIERARCHY.csv",
 }
 MIN_ADAPTATION_EXAMPLES = 12
 MIN_VALIDATION_EXAMPLES = 6
@@ -297,6 +298,7 @@ def fetch_usgs(site, days=90, source_choice="Legacy + current (auto)"):
                 part["time"] = pd.to_datetime(part["time"], utc=True, errors="coerce")
                 values = pd.to_numeric(part["value"], errors="coerce")
                 part["value"] = clean_values(values.mask(values <= -99990), col)
+                part = part.dropna(subset=["value"])
                 part = part.dropna(subset=["time", "value"])
                 if not part.empty:
                     parts.append(part)
@@ -719,8 +721,46 @@ def main():
             DISPLAY_TZ = STATION_TIMEZONES.get(config["id"], "UTC") if selected_timezone == "Station local (automatic)" else selected_timezone
             source_choice = st.selectbox("USGS data source", ["Legacy + current (auto)", "Current only"], key="aquasentry_usgs_source", help="Legacy API shuts down 2027-02-22.")
         check_feeds = st.button("Check all five station feeds", use_container_width=True)
-    tz = DISPLAY_TZ
-    show_brand_banner()
+        tz = DISPLAY_TZ
+        show_brand_banner()
+    
+    # ESP32 TAB (oyster farmer only)
+    app_mode = st.radio("Navigation", ["Public Forecast", "ESP32 Sensor Upload"], horizontal=True, label_visibility="collapsed")
+    
+    if app_mode == "ESP32 Sensor Upload":
+        st.markdown("Local Sensor Data Upload")
+        
+        password = st.text_input("Enter Sensor Password", type="password")
+        if password != "AquaSentry1234":
+            st.warning("Please enter the correct password to access local sensor tools.")
+            st.stop()
+            
+        st.success("Access Granted.")
+        
+        with st.expander("How to Recieve ESP32", expanded=True):
+            st.markdown("""
+            1. **Connect to Wi-Fi:** Go to iPhone Settings > Wi-Fi and connect to **Aqua Sentry**.
+            2. **Password:** `AquaSentry1234`
+            4. **Open Safari** and go to: `http://192.168.4.1`
+            5. **Download:** Click the "Download CSV" button on that page.
+            6. **Reconnect:** Switch your iPhone Wi-Fi back to your normal home network/celluar data.
+            7. **Upload:** Use the button below to upload the CSV you just downloaded.
+            """)
+            
+        uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
+        
+        if uploaded_file is not None:
+            st.success(f"File uploaded: {uploaded_file.name}")
+            try:
+                df_sensor = pd.read_csv(uploaded_file)
+                st.write("### Raw Sensor Data")
+                st.dataframe(df_sensor.head(20))
+                #TODO: inject model projections here
+            except Exception as e:
+                st.error(f"Error reading CSV: {e}")
+                
+        st.stop() 
+
     station = config["id"].strip()
     try:
         with st.spinner("Loading station data…"):
