@@ -122,8 +122,6 @@ TIMEZONE_OPTIONS = [
     "America/Denver", "America/Los_Angeles", "Europe/London", "Europe/Paris",
     "Asia/Kolkata", "Asia/Tokyo", "Australia/Sydney",
 ]
-
-
 def format_time(value, tz=None):
     if value is None or pd.isna(value):
         return "Unavailable"
@@ -298,7 +296,6 @@ def fetch_usgs(site, days=90, source_choice="Legacy + current (auto)"):
                 part["time"] = pd.to_datetime(part["time"], utc=True, errors="coerce")
                 values = pd.to_numeric(part["value"], errors="coerce")
                 part["value"] = clean_values(values.mask(values <= -99990), col)
-                part = part.dropna(subset=["value"])
                 part = part.dropna(subset=["time", "value"])
                 if not part.empty:
                     parts.append(part)
@@ -359,8 +356,6 @@ def hourly_history(raw, provider, noaa_station=""):
         if count:
             notes[col] = f"{count} interpolated hourly estimates"
     return hourly, sources, notes
-
-
 def asset_signature():
     paths = []
     for meta in VARIABLES.values():
@@ -368,6 +363,7 @@ def asset_signature():
         paths.extend(folder.glob("*.json"))
         paths.extend(folder.glob("*.csv"))
     return tuple((str(p.relative_to(ROOT)), p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(paths))
+
 
 @st.cache_resource(show_spinner=False)
 def load_assets(signature):
@@ -381,19 +377,21 @@ def load_assets(signature):
                 model = xgb.XGBRegressor()
                 model.load_model(str(path))
                 booster = model.get_booster()
-                if booster.num_features() != len(FEATURE_COLUMNS):
-                    raise ValueError("Expected 22 features.")
-                if booster.feature_names and booster.feature_names != FEATURE_COLUMNS:
+                expected = len(FEATURE_COLUMNS)
+                actual = booster.num_features()
+                if actual not in (expected, expected - 4):
+                    raise ValueError(f"Expected {expected} or {expected-4} features, got {actual}.")
+                if booster.feature_names and actual == expected and booster.feature_names != FEATURE_COLUMNS:
                     raise ValueError("Model feature names/order differ from app schema.")
                 models[key][horizon] = model
             except Exception as exc:
                 issues.append(f"{path.relative_to(ROOT)}: {exc}")
-        for target, path in [(hierarchies, folder / HIERARCHIES[key]), (metrics, folder / HIERARCHIES[key].replace("HIERARCHY", "METHOD_METRICS"))]:
-            try:
-                target[key] = pd.read_csv(path, dtype=str)
-            except Exception as exc:
-                target[key] = pd.DataFrame()
-                issues.append(f"{path.relative_to(ROOT)}: {exc}")
+        try:
+            hierarchies[key] = pd.read_csv(folder / HIERARCHIES[key], dtype=str)
+        except Exception as exc:
+            hierarchies[key] = pd.DataFrame()
+            issues.append(f"{HIERARCHIES[key]}: {exc}")
+        metrics[key] = pd.DataFrame()
     return models, hierarchies, metrics, issues
 
 
@@ -456,7 +454,12 @@ def base_predictions(key, horizon, features, baseline, assets, method):
         if model is None:
             sources[:] = "Persistence (model unavailable)"
             return prediction, sources
-        candidate = np.asarray(model.predict(features), dtype=float)
+        if key == "turbidity":
+            drop = [c for c in features.columns if c == "salinity_PSU" or c.startswith("salinity_PSU_lag")]
+            model_input = features.drop(columns=drop, errors="ignore")
+        else:
+            model_input = features
+        candidate = np.asarray(model.predict(model_input), dtype=float)
         finite = np.isfinite(candidate)
         prediction[finite] = candidate[finite]
         sources[finite] = "XGBoost"
@@ -617,9 +620,9 @@ def draw_forecast(history, forecast, hours, sources, tz=None):
     ticks = pd.date_range(start.ceil("6h"), end, freq="6h")
     ticktext = [t.tz_convert(tz).strftime("%b %d<br>%H:%M %Z") for t in ticks]
     fig.update_xaxes(tickmode="array", tickvals=list(ticks), ticktext=ticktext, range=[start, end], showline=False, zeroline=False, gridcolor="#edf2f7", tickfont=dict(size=11, color="#70869a"))
-    fig.update_xaxes(title_text=f"Time ({tz})", row=3, col=1)
+    fig.update_xaxes(title_text=f"Time ({tz})", row=4, col=1)
     fig.update_yaxes(showline=False, zeroline=False, gridcolor="#edf2f7", tickfont=dict(size=11, color="#70869a"), nticks=5)
-    fig.update_layout(height=790, hovermode="x unified", template="plotly_white", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#ffffff", font=dict(family="DM Sans, sans-serif", color="#34556f", size=12), hoverlabel=dict(bgcolor="#ffffff", bordercolor="#dce7f2", font=dict(family="DM Sans, sans-serif", color="#214a6b", size=13)), legend=dict(orientation="h", y=1.12, x=0, title_text=""), margin=dict(l=55, r=20, t=110, b=45))
+    fig.update_layout(height=950, hovermode="x unified", template="plotly_white", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#ffffff", font=dict(family="DM Sans, sans-serif", color="#34556f", size=12), hoverlabel=dict(bgcolor="#ffffff", bordercolor="#dce7f2", font=dict(family="DM Sans, sans-serif", color="#214a6b", size=13)), legend=dict(orientation="h", y=1.08, x=0, title_text=""), margin=dict(l=55, r=20, t=110, b=45))
     st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False, "displayModeBar": False})
 
 
@@ -688,8 +691,6 @@ def show_brand_banner():
         except OSError:
             logo_html = ""
     st.markdown('<div class="hero">' + logo_html + '<div><h1>AquaSentry</h1><p>Predict Hypoxia. Prevent Hypoxia. Save Marine Ecosystems.</p></div></div>', unsafe_allow_html=True)
-
-
 def load_selected_station(config, source_choice):
     station = config["id"]
     if not re.fullmatch(r"\d{8}(\d{7})?", station):
@@ -704,6 +705,7 @@ def main():
     st.markdown(STYLE, unsafe_allow_html=True)
     with st.sidebar:
         st.markdown("### Monitoring station")
+        app_mode = st.radio("Mode", ["Public Forecast", "ESP32 Sensor Upload"])
         choice = st.selectbox("Select station", list(STATIONS), label_visibility="collapsed")
         config = dict(STATIONS[choice])
         if config["provider"] == "custom":
@@ -721,46 +723,35 @@ def main():
             DISPLAY_TZ = STATION_TIMEZONES.get(config["id"], "UTC") if selected_timezone == "Station local (automatic)" else selected_timezone
             source_choice = st.selectbox("USGS data source", ["Legacy + current (auto)", "Current only"], key="aquasentry_usgs_source", help="Legacy API shuts down 2027-02-22.")
         check_feeds = st.button("Check all five station feeds", use_container_width=True)
-        tz = DISPLAY_TZ
-        show_brand_banner()
-    
-    # ESP32 TAB (oyster farmer only)
-    app_mode = st.radio("Navigation", ["Public Forecast", "ESP32 Sensor Upload"], horizontal=True, label_visibility="collapsed")
-    
+    tz = DISPLAY_TZ
+    show_brand_banner()
     if app_mode == "ESP32 Sensor Upload":
-        st.markdown("Local Sensor Data Upload")
-        
+        st.markdown("### Local Sensor Data Upload")
         password = st.text_input("Enter Sensor Password", type="password")
         if password != "AquaSentry1234":
             st.warning("Please enter the correct password to access local sensor tools.")
             st.stop()
-            
         st.success("Access Granted.")
-        
-        with st.expander("How to Recieve ESP32", expanded=True):
+        with st.expander("How to download your data from the ESP32", expanded=True):
             st.markdown("""
-            1. **Connect to Wi-Fi:** Go to iPhone Settings > Wi-Fi and connect to **Aqua Sentry**.
-            2. **Password:** `AquaSentry1234`
-            4. **Open Safari** and go to: `http://192.168.4.1`
-            5. **Download:** Click the "Download CSV" button on that page.
-            6. **Reconnect:** Switch your iPhone Wi-Fi back to your normal home network/celluar data.
-            7. **Upload:** Use the button below to upload the CSV you just downloaded.
+1. **Connect to Wi-Fi:** Open iPhone Settings > Wi-Fi and connect to **Aqua Sentry**.
+2. **Password:** `AquaSentry1234`
+3. **Warning:** Your iPhone may say "No Internet Connection". This is expected.
+4. **Open Safari:** Go to `http://192.168.4.1`
+5. **Download:** Tap the button on that page to download the CSV.
+6. **Reconnect:** Switch your iPhone Wi-Fi back to your normal network or cellular data.
+7. **Upload:** Use the button below to upload the CSV you just downloaded.
             """)
-            
         uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
-        
         if uploaded_file is not None:
             st.success(f"File uploaded: {uploaded_file.name}")
             try:
                 df_sensor = pd.read_csv(uploaded_file)
                 st.write("### Raw Sensor Data")
                 st.dataframe(df_sensor.head(20))
-                #TODO: inject model projections here
             except Exception as e:
                 st.error(f"Error reading CSV: {e}")
-                
-        st.stop() 
-
+        st.stop()
     station = config["id"].strip()
     try:
         with st.spinner("Loading station data…"):
@@ -801,14 +792,12 @@ def main():
     forecast, adaptation = None, {}
     assets = None
     asset_issues = []
-    asset_error = None
     try:
         signature = asset_signature()
         with st.spinner("Loading models…"):
             assets = load_assets(signature)
             asset_issues = assets[3]
     except Exception as exc:
-        asset_error = exc
         st.error(f"Model assets could not be loaded: {exc}")
     if assets is not None:
         try:
