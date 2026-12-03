@@ -452,11 +452,21 @@ def base_predictions(key, horizon, features, baseline, assets, method):
         if model is None:
             sources[:] = "Persistence (model unavailable)"
             return prediction, sources
-        if key == "turbidity":
-            drop = [c for c in features.columns if c == "salinity_PSU" or c.startswith("salinity_PSU_lag")]
-        else:
-            drop = [c for c in features.columns if c == "turbidity_NTU" or c.startswith("turbidity_NTU_lag")]
-            model_input = features.drop(columns=drop, errors="ignore")
+        try:
+            names = model.get_booster().feature_names
+            if names:
+                model_input = features.reindex(columns=names, fill_value=np.nan)
+            else:
+                model_input = features
+            candidate = np.asarray(model.predict(model_input), dtype=float)
+        except Exception as e:
+            sources[:] = f"Persistence (predict error: {type(e).__name__})"
+            return prediction, sources
+        finite = np.isfinite(candidate)
+        prediction[finite] = candidate[finite]
+        sources[finite] = "XGBoost"
+        sources[~finite] = "Persistence (non-finite model output)"
+    return prediction, sources
 
 @st.cache_data(ttl=900, show_spinner=False)
 def build_station_adaptation(history, hourly_provenance, station, signature, policy_version, _assets):
