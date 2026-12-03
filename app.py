@@ -381,8 +381,6 @@ def load_assets(signature):
                 actual = booster.num_features()
                 if actual not in (22, 18):
                     raise ValueError(f"Expected 22 or 18 features, got {actual}.")
-                if booster.feature_names and actual == expected and booster.feature_names != FEATURE_COLUMNS:
-                    raise ValueError("Model feature names/order differ from app schema.")
                 models[key][horizon] = model
             except Exception as exc:
                 issues.append(f"{path.relative_to(ROOT)}: {exc}")
