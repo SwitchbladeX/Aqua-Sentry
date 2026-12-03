@@ -31,7 +31,8 @@ MODEL_VARIABLES = {
 VARIABLES = {label: meta for label, meta in MODEL_VARIABLES.items() if meta["key"] != "salinity"}
 VALUE_COLUMNS = [meta["column"] for meta in MODEL_VARIABLES.values()]
 LAGS = [1, 3, 6, 12]
-FEATURE_COLUMNS = VALUE_COLUMNS + [f"{col}_lag{lag}h" for col in VALUE_COLUMNS for lag in LAGS] + ["hour", "month"]
+BASE_COLUMNS = ["DO_mgL", "temp_C", "pH", "salinity_PSU"]
+FEATURE_COLUMNS = BASE_COLUMNS + [f"{col}_lag{lag}h" for col in BASE_COLUMNS for lag in LAGS] + ["hour", "month"]
 HIERARCHIES = {
     "do": "DO_VALIDATION_HIERARCHY.csv",
     "temp": "TEMP_VALIDATION_HIERARCHY.csv",
@@ -380,7 +381,7 @@ def load_assets(signature):
                 expected = len(FEATURE_COLUMNS)
                 actual = booster.num_features()
                 if actual not in (expected, expected - 4):
-                    raise ValueError(f"Expected {expected} or {expected-4} features, got {actual}.")
+                    raise ValueError(f"Expected {expected} or {expected - 4} features, got {actual}.")
                 if booster.feature_names and actual == expected and booster.feature_names != FEATURE_COLUMNS:
                     raise ValueError("Model feature names/order differ from app schema.")
                 models[key][horizon] = model
@@ -401,7 +402,7 @@ def make_features(history, timestamp):
         for lag in LAGS:
             row[f"{col}_lag{lag}h"] = history[col].get(timestamp - pd.Timedelta(hours=lag), np.nan)
     row.update(hour=timestamp.hour, month=timestamp.month)
-    return pd.DataFrame([row], columns=FEATURE_COLUMNS, dtype=float).replace([np.inf, -np.inf], np.nan)
+    return pd.DataFrame([row], dtype=float).replace([np.inf, -np.inf], np.nan)
 
 
 def build_feature_history(history):
@@ -456,15 +457,10 @@ def base_predictions(key, horizon, features, baseline, assets, method):
             return prediction, sources
         if key == "turbidity":
             drop = [c for c in features.columns if c == "salinity_PSU" or c.startswith("salinity_PSU_lag")]
-            model_input = features.drop(columns=drop, errors="ignore")
         else:
-            model_input = features
+            drop = [c for c in features.columns if c == "turbidity_NTU" or c.startswith("turbidity_NTU_lag")]
+        model_input = features.drop(columns=drop, errors="ignore")
         candidate = np.asarray(model.predict(model_input), dtype=float)
-        finite = np.isfinite(candidate)
-        prediction[finite] = candidate[finite]
-        sources[finite] = "XGBoost"
-        sources[~finite] = "Persistence (non-finite model output)"
-    return prediction, sources
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -539,7 +535,7 @@ def make_forecast(history, sources, station, assets, adaptation):
     if pd.Timestamp.now(tz="UTC") - (origin + pd.Timedelta(hours=1)) > pd.Timedelta(hours=3):
         raise ValueError("Latest completed observation hour is delayed by more than three hours. History remains visible; a current forecast is withheld.")
     features = make_features(history, origin)
-    water_columns = [col for col in FEATURE_COLUMNS if col not in ("hour", "month")]
+    water_columns = [col for col in features.columns if col not in ("hour", "month")]
     if not np.isfinite(features[water_columns].to_numpy()).any():
         raise ValueError("No water measurements support this forecast origin.")
     missing, estimated = forecast_input_details(features, sources, origin)
@@ -744,13 +740,115 @@ def main():
             """)
         uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
         if uploaded_file is not None:
-            st.success(f"File uploaded: {uploaded_file.name}")
             try:
-                df_sensor = pd.read_csv(uploaded_file)
-                st.write("### Raw Sensor Data")
-                st.dataframe(df_sensor.head(20))
+                raw_text = uploaded_file.read().decode("utf-8", errors="replace")
+                df_sensor = pd.read_csv(pd.io.common.StringIO(raw_text))
             except Exception as e:
-                st.error(f"Error reading CSV: {e}")
+                st.error(f"Could not read file: {e}")
+                st.stop()
+
+            expected = {"timestamp", "temperature_C", "turbidity_ADC", "turbidity_voltage_V"}
+            if not expected.issubset(df_sensor.columns):
+                st.error(f"Missing columns. Expected {sorted(expected)}. Found {sorted(df_sensor.columns)}.")
+                st.stop()
+
+            parsed = pd.to_datetime(df_sensor["timestamp"], errors="coerce", utc=True)
+            bad_mask = parsed.isna()
+            n_bad = int(bad_mask.sum())
+            n_good = len(df_sensor) - n_bad
+            if n_good == 0:
+                st.error(f"All {len(df_sensor)} rows had unparseable timestamps.")
+                st.stop()
+
+            clean = df_sensor.loc[~bad_mask].copy()
+            clean["timestamp"] = parsed[~bad_mask]
+            clean["temperature_C"] = pd.to_numeric(clean["temperature_C"], errors="coerce")
+            clean["turbidity_ADC"] = pd.to_numeric(clean["turbidity_ADC"], errors="coerce")
+            clean["turbidity_voltage_V"] = pd.to_numeric(clean["turbidity_voltage_V"], errors="coerce")
+            clean = clean.dropna(subset=["temperature_C", "turbidity_ADC"])
+            clean = clean.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+
+            st.success(f"File uploaded: {uploaded_file.name}")
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Valid rows", len(clean))
+            col2.metric("Rejected rows", n_bad)
+            col3.metric("Date range", f"{clean['timestamp'].min():%b %d} – {clean['timestamp'].max():%b %d}")
+
+            if n_bad > 0:
+                st.warning(f"{n_bad} row(s) had invalid timestamps and were excluded. The firmware likely reset to 2000-01-01 with a bad clock.")
+
+            if len(clean) < 2:
+                st.error("Not enough valid readings to plot or forecast.")
+                st.stop()
+
+            st.markdown("### Readings")
+            st.dataframe(clean.tail(50), use_container_width=True, hide_index=True)
+
+            st.markdown("### Statistics")
+            stats = pd.DataFrame({
+                "Min": [clean["temperature_C"].min(), clean["turbidity_ADC"].min()],
+                "Max": [clean["temperature_C"].max(), clean["turbidity_ADC"].max()],
+                "Mean": [clean["temperature_C"].mean(), clean["turbidity_ADC"].mean()],
+            }, index=["Temperature (°C)", "Turbidity (ADC)"])
+            st.dataframe(stats.round(2), use_container_width=True)
+
+            fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1, subplot_titles=["Temperature (°C)", "Turbidity (ADC)"])
+            fig.add_trace(go.Scatter(x=clean["timestamp"], y=clean["temperature_C"], mode="lines+markers", name="Temperature", line=dict(color="#246fba", width=2)), row=1, col=1)
+            fig.add_trace(go.Scatter(x=clean["timestamp"], y=clean["turbidity_ADC"], mode="lines+markers", name="Turbidity", line=dict(color="#16a394", width=2)), row=2, col=1)
+            fig.update_layout(height=560, template="plotly_white", hovermode="x unified", showlegend=False, margin=dict(l=55, r=20, t=60, b=40))
+            st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
+
+            st.markdown("### Forecast from this sensor data")
+            st.caption("The app resamples your readings to hourly medians, aligns them with the most recent USGS data for the nearest station, and runs the 24 turbidity models. USGS supplies DO and pH because the sensor does not measure them.")
+
+            hourly_sensor = clean.set_index("timestamp").resample("1h").median(numeric_only=True)
+            hourly_sensor = hourly_sensor.dropna(subset=["temperature_C"])
+
+            nearest = st.selectbox(
+                "Which USGS station should supply DO and pH?",
+                ["01303152", "01304562"],
+                format_func=lambda s: {"01303152": "West Harbor (01303152)", "01304562": "Peconic River (01304562)"}[s],
+                key="sensor_usgs_source",
+            )
+
+            try:
+                with st.spinner(f"Loading USGS data from {nearest}..."):
+                    usgs_records, _ = fetch_usgs(nearest, days=14, source_choice=source_choice)
+                    usgs_raw = pick_newest_series(usgs_records)
+                    usgs_hourly, _, _ = hourly_history(usgs_raw, "USGS")
+
+                last_sensor = hourly_sensor.index[-1]
+                overlap = usgs_hourly.loc[usgs_hourly.index <= last_sensor].tail(24)
+                if overlap.empty:
+                    st.warning("No overlapping USGS data near the sensor timestamps. Forecast skipped.")
+                else:
+                    merged = usgs_hourly.copy()
+                    for col in ["temp_C", "turbidity_NTU"]:
+                        if col in merged.columns:
+                            merged[col] = np.nan
+                    for ts, row in hourly_sensor.iterrows():
+                        if ts in merged.index:
+                            merged.at[ts, "temp_C"] = row["temperature_C"]
+                            merged.at[ts, "turbidity_NTU"] = row["turbidity_ADC"] / 1000.0
+
+                    signature = asset_signature()
+                    assets = load_assets(signature)
+                    sources = pd.DataFrame("Sensor", index=merged.index, columns=VALUE_COLUMNS).mask(merged.isna(), "Missing")
+                    forecast_df, _, issue = get_forecast(merged, sources, nearest, assets, signature, False, PIPELINE_VERSION)
+                    if issue:
+                        st.caption(issue)
+                    turb_rows = forecast_df[forecast_df.variable == "turbidity"].sort_values("horizon")
+                    if turb_rows.empty:
+                        st.warning("No turbidity forecast produced. Check the model assets.")
+                    else:
+                        fig2 = go.Figure()
+                        fig2.add_trace(go.Scatter(x=merged.index, y=merged["turbidity_NTU"], mode="lines", name="Sensor history", line=dict(color="#246fba", width=2)))
+                        fig2.add_trace(go.Scatter(x=turb_rows.timestamp, y=turb_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
+                        fig2.update_layout(height=380, template="plotly_white", hovermode="x unified", title="Turbidity: history and forecast", margin=dict(l=55, r=20, t=60, b=40))
+                        st.plotly_chart(fig2, use_container_width=True, config={"displaylogo": False})
+                        st.caption("Sensor ADC is converted to approximate NTU at a 1:1000 ratio. Calibrate this constant against a commercial meter before relying on the absolute turbidity value.")
+            except Exception as e:
+                st.error(f"Forecast failed: {e}")
         st.stop()
     station = config["id"].strip()
     try:
