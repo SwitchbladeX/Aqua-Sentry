@@ -28,7 +28,9 @@ MODEL_VARIABLES = {
     "Salinity": {"key": "salinity", "folder": "salinity", "prefix": "Salinity", "column": "salinity_PSU", "unit": "PSU", "code": "90860"},
     "Turbidity": {"key": "turbidity", "folder": "turbidity", "prefix": "Turbidity", "column": "turbidity_NTU", "unit": "NTU", "code": "63680"},
 }
-VARIABLES = {label: meta for label, meta in MODEL_VARIABLES.items() if meta["key"] != "salinity"}
+VARIABLES = {label: meta for label, meta in MODEL_VARIABLES.items() if meta["key"] not in ("salinity", "turbidity")}
+SENSOR_VARIABLES = {"Turbidity": MODEL_VARIABLES["Turbidity"]}
+FORECAST_MODEL_VARIABLES = {label: meta for label, meta in MODEL_VARIABLES.items() if meta["key"] != "salinity"}
 VALUE_COLUMNS = [meta["column"] for meta in MODEL_VARIABLES.values()]
 LAGS = [1, 3, 6, 12]
 BASE_COLUMNS = ["DO_mgL", "temp_C", "pH", "salinity_PSU"]
@@ -359,7 +361,7 @@ def hourly_history(raw, provider, noaa_station=""):
     return hourly, sources, notes
 def asset_signature():
     paths = []
-    for meta in VARIABLES.values():
+    for meta in FORECAST_MODEL_VARIABLES.values():
         folder = MODEL_ROOT / meta["folder"]
         paths.extend(folder.glob("*.json"))
         paths.extend(folder.glob("*.csv"))
@@ -369,7 +371,7 @@ def asset_signature():
 @st.cache_resource(show_spinner=False)
 def load_assets(signature):
     models, hierarchies, metrics, issues = {}, {}, {}, []
-    for meta in VARIABLES.values():
+    for meta in FORECAST_MODEL_VARIABLES.values():
         key, folder = meta["key"], MODEL_ROOT / meta["folder"]
         models[key] = {}
         for horizon in range(1, 25):
@@ -394,17 +396,17 @@ def load_assets(signature):
 
 
 def make_features(history, timestamp):
-    row = {col: history.at[timestamp, col] for col in VALUE_COLUMNS}
-    for col in VALUE_COLUMNS:
+    row = {col: history.at[timestamp, col] for col in BASE_COLUMNS}
+    for col in BASE_COLUMNS:
         for lag in LAGS:
             row[f"{col}_lag{lag}h"] = history[col].get(timestamp - pd.Timedelta(hours=lag), np.nan)
     row.update(hour=timestamp.hour, month=timestamp.month)
-    return pd.DataFrame([row], dtype=float).replace([np.inf, -np.inf], np.nan)
+    return pd.DataFrame([row], columns=FEATURE_COLUMNS, dtype=float).replace([np.inf, -np.inf], np.nan)
 
 
 def build_feature_history(history):
-    result = history.reindex(columns=VALUE_COLUMNS).copy()
-    for col in VALUE_COLUMNS:
+    result = history.reindex(columns=BASE_COLUMNS).copy()
+    for col in BASE_COLUMNS:
         for lag in LAGS:
             result[f"{col}_lag{lag}h"] = history[col].reindex(history.index - pd.Timedelta(hours=lag)).to_numpy()
     result["hour"] = result.index.hour
@@ -524,7 +526,7 @@ def build_station_adaptation(history, hourly_provenance, station, signature, pol
 def forecast_input_details(features, sources, origin):
     missing = features.columns[features.iloc[0].isna()].tolist()
     estimated = []
-    for col in VALUE_COLUMNS:
+    for col in BASE_COLUMNS:
         for lag in [0] + LAGS:
             time = origin - pd.Timedelta(hours=lag)
             if time in sources.index and str(sources.at[time, col]).startswith("Interpolated"):
@@ -532,7 +534,7 @@ def forecast_input_details(features, sources, origin):
     return missing, estimated
 
 
-def make_forecast(history, sources, station, assets, adaptation):
+def make_forecast(history, sources, station, assets, adaptation, forecast_variables=None):
     available = history.replace([np.inf, -np.inf], np.nan).dropna(how="all")
     if available.empty:
         raise ValueError("No supported measurements are available. Interpolation cannot create an absent series.")
@@ -545,7 +547,8 @@ def make_forecast(history, sources, station, assets, adaptation):
         raise ValueError("No water measurements support this forecast origin.")
     missing, estimated = forecast_input_details(features, sources, origin)
     rows = []
-    for label, meta in VARIABLES.items():
+    forecast_variables = VARIABLES if forecast_variables is None else forecast_variables
+    for label, meta in forecast_variables.items():
         key, col = meta["key"], meta["column"]
         baseline = float(history.at[origin, col])
         if not np.isfinite(baseline):
@@ -579,14 +582,14 @@ def make_forecast(history, sources, station, assets, adaptation):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def get_forecast(history, sources, station, _assets, signature, adaptation_enabled, policy_version):
+def get_forecast(history, sources, station, _assets, signature, adaptation_enabled, policy_version, forecast_variables=None):
     adaptation, issue = {}, None
     if adaptation_enabled:
         try:
             adaptation = build_station_adaptation(history, sources, station, signature, policy_version, _assets)
         except Exception as exc:
             issue = f"Station adjustment unavailable; base forecasts remain active: {exc}"
-    forecast = make_forecast(history, sources, station, _assets, adaptation)
+    forecast = make_forecast(history, sources, station, _assets, adaptation, forecast_variables=forecast_variables)
     forecast.attrs["generated_at_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
     return forecast, adaptation, issue
 
@@ -595,7 +598,7 @@ def draw_forecast(history, forecast, hours, sources, tz=None):
     tz = tz or DISPLAY_TZ
     origin = forecast.origin.iloc[0]
     start, end = origin - pd.Timedelta(hours=hours), origin + pd.Timedelta(hours=24)
-    fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=.075, subplot_titles=[f'{label} · {meta["unit"]}' for label, meta in VARIABLES.items()])
+    fig = make_subplots(rows=len(VARIABLES), cols=1, shared_xaxes=True, vertical_spacing=.075, subplot_titles=[f'{label} · {meta["unit"]}' for label, meta in VARIABLES.items()])
     has_corrections = forecast.station_correction.abs().gt(1e-9).any()
     legend_shown = set()
     for row, (label, meta) in enumerate(VARIABLES.items(), 1):
@@ -621,9 +624,9 @@ def draw_forecast(history, forecast, hours, sources, tz=None):
     ticks = pd.date_range(start.ceil("6h"), end, freq="6h")
     ticktext = [t.tz_convert(tz).strftime("%b %d<br>%H:%M %Z") for t in ticks]
     fig.update_xaxes(tickmode="array", tickvals=list(ticks), ticktext=ticktext, range=[start, end], showline=False, zeroline=False, gridcolor="#edf2f7", tickfont=dict(size=11, color="#70869a"))
-    fig.update_xaxes(title_text=f"Time ({tz})", row=4, col=1)
+    fig.update_xaxes(title_text=f"Time ({tz})", row=len(VARIABLES), col=1)
     fig.update_yaxes(showline=False, zeroline=False, gridcolor="#edf2f7", tickfont=dict(size=11, color="#70869a"), nticks=5)
-    fig.update_layout(height=950, hovermode="x unified", template="plotly_white", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#ffffff", font=dict(family="DM Sans, sans-serif", color="#34556f", size=12), hoverlabel=dict(bgcolor="#ffffff", bordercolor="#dce7f2", font=dict(family="DM Sans, sans-serif", color="#214a6b", size=13)), legend=dict(orientation="h", y=1.08, x=0, title_text=""), margin=dict(l=55, r=20, t=110, b=45))
+    fig.update_layout(height=760, hovermode="x unified", template="plotly_white", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#ffffff", font=dict(family="DM Sans, sans-serif", color="#34556f", size=12), hoverlabel=dict(bgcolor="#ffffff", bordercolor="#dce7f2", font=dict(family="DM Sans, sans-serif", color="#214a6b", size=13)), legend=dict(orientation="h", y=1.08, x=0, title_text=""), margin=dict(l=55, r=20, t=110, b=45))
     st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False, "displayModeBar": False})
 
 
@@ -839,7 +842,7 @@ def main():
                     signature = asset_signature()
                     assets = load_assets(signature)
                     sources = pd.DataFrame("Sensor", index=merged.index, columns=VALUE_COLUMNS).mask(merged.isna(), "Missing")
-                    forecast_df, _, issue = get_forecast(merged, sources, nearest, assets, signature, False, PIPELINE_VERSION)
+                    forecast_df, _, issue = get_forecast(merged, sources, nearest, assets, signature, False, PIPELINE_VERSION, forecast_variables=SENSOR_VARIABLES)
                     if issue:
                         st.caption(issue)
                     turb_rows = forecast_df[forecast_df.variable == "turbidity"].sort_values("horizon")
@@ -872,7 +875,7 @@ def main():
     st.markdown('<div class="station-id">' + html.escape(provider) + ' ' + html.escape(station) + '</div><div class="station-title">' + html.escape(name) + '</div>', unsafe_allow_html=True)
     st.caption(f"Latest hourly readings · {tz}")
     now = pd.Timestamp.now(tz="UTC")
-    for box, (label, meta) in zip(st.columns(4), VARIABLES.items()):
+    for box, (label, meta) in zip(st.columns(len(VARIABLES)), VARIABLES.items()):
         series = history[meta["column"]].dropna()
         with box:
             if series.empty:
