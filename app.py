@@ -460,7 +460,7 @@ def base_predictions(key, horizon, features, baseline, assets, method):
                 model_input = features
             candidate = np.asarray(model.predict(model_input), dtype=float)
         except Exception as e:
-            sources[:] = f"Persistence (predict error: {type(e).__name__})"
+            sources[:] = f"Persistence (predict error: {e})"
             return prediction, sources
         finite = np.isfinite(candidate)
         prediction[finite] = candidate[finite]
