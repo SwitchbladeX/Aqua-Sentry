@@ -378,10 +378,9 @@ def load_assets(signature):
                 model = xgb.XGBRegressor()
                 model.load_model(str(path))
                 booster = model.get_booster()
-                expected = len(FEATURE_COLUMNS)
                 actual = booster.num_features()
-                if actual not in (expected, expected - 4):
-                    raise ValueError(f"Expected {expected} or {expected - 4} features, got {actual}.")
+                if actual not in (22, 18):
+                    raise ValueError(f"Expected 22 or 18 features, got {actual}.")
                 if booster.feature_names and actual == expected and booster.feature_names != FEATURE_COLUMNS:
                     raise ValueError("Model feature names/order differ from app schema.")
                 models[key][horizon] = model
@@ -459,9 +458,7 @@ def base_predictions(key, horizon, features, baseline, assets, method):
             drop = [c for c in features.columns if c == "salinity_PSU" or c.startswith("salinity_PSU_lag")]
         else:
             drop = [c for c in features.columns if c == "turbidity_NTU" or c.startswith("turbidity_NTU_lag")]
-        model_input = features.drop(columns=drop, errors="ignore")
-        candidate = np.asarray(model.predict(model_input), dtype=float)
-
+            model_input = features.drop(columns=drop, errors="ignore")
 
 @st.cache_data(ttl=900, show_spinner=False)
 def build_station_adaptation(history, hourly_provenance, station, signature, policy_version, _assets):
@@ -535,7 +532,7 @@ def make_forecast(history, sources, station, assets, adaptation):
     if pd.Timestamp.now(tz="UTC") - (origin + pd.Timedelta(hours=1)) > pd.Timedelta(hours=3):
         raise ValueError("Latest completed observation hour is delayed by more than three hours. History remains visible; a current forecast is withheld.")
     features = make_features(history, origin)
-    water_columns = [col for col in features.columns if col not in ("hour", "month")]
+        water_columns = [col for col in features.columns if col not in ("hour", "month")]
     if not np.isfinite(features[water_columns].to_numpy()).any():
         raise ValueError("No water measurements support this forecast origin.")
     missing, estimated = forecast_input_details(features, sources, origin)
