@@ -532,7 +532,7 @@ def make_forecast(history, sources, station, assets, adaptation):
     if pd.Timestamp.now(tz="UTC") - (origin + pd.Timedelta(hours=1)) > pd.Timedelta(hours=3):
         raise ValueError("Latest completed observation hour is delayed by more than three hours. History remains visible; a current forecast is withheld.")
     features = make_features(history, origin)
-        water_columns = [col for col in features.columns if col not in ("hour", "month")]
+    water_columns = [col for col in features.columns if col not in ("hour", "month")]
     if not np.isfinite(features[water_columns].to_numpy()).any():
         raise ValueError("No water measurements support this forecast origin.")
     missing, estimated = forecast_input_details(features, sources, origin)
