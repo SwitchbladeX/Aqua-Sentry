@@ -863,22 +863,29 @@ def main():
                     fig_turb.update_layout(height=280, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=40, b=40))
                     st.plotly_chart(fig_turb, use_container_width=True, config={"displaylogo": False})
 
-                    st.markdown("### DO and pH Forecast")
-                    st.warning("DO AND PH MODELS ARE USING USGS STATION NOT SENSOR DATA")
-                    
-                    col_do, col_ph = st.columns(2)
                     do_rows = forecast_df[forecast_df.variable == "do"].sort_values("horizon")
-                    ph_rows = forecast_df[forecast_df.variable == "ph"].sort_values("horizon")
-                    
-                    with col_do:
-                        st.markdown("**Dissolved Oxygen (mg/L)**")
-                        if not do_rows.empty:
-                            st.dataframe(do_rows[["horizon", "prediction"]].rename(columns={"horizon": "Hour", "prediction": "DO"}), hide_index=True, use_container_width=True)
-                    with col_ph:
-                        st.markdown("**pH**")
-                        if not ph_rows.empty:
-                            st.dataframe(ph_rows[["horizon", "prediction"]].rename(columns={"horizon": "Hour", "prediction": "pH"}), hide_index=True, use_container_width=True)
+                    st.markdown("### Dissolved Oxygen Forecast")
+                    st.warning("DO MODEL IS USING USGS STATION FOR DO, BUT YOUR SENSOR'S TEMPERATURE")
+                    if do_rows.empty:
+                        st.warning("No DO forecast produced.")
+                    else:
+                        fig_do = go.Figure()
+                        fig_do.add_trace(go.Scatter(x=merged.index, y=merged["DO_mgL"], mode="lines", name="USGS DO History", line=dict(color="#246fba", width=2)))
+                        fig_do.add_trace(go.Scatter(x=do_rows.timestamp, y=do_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
+                        fig_do.update_layout(height=380, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=60, b=40))
+                        st.plotly_chart(fig_do, use_container_width=True, config={"displaylogo": False})
 
+                    ph_rows = forecast_df[forecast_df.variable == "ph"].sort_values("horizon")
+                    st.markdown("### pH Forecast")
+                    st.warning("pH MODEL IS USING USGS STATION FOR pH, BUT YOUR SENSOR'S TEMPERATURE")
+                    if ph_rows.empty:
+                        st.warning("No pH forecast produced.")
+                    else:
+                        fig_ph = go.Figure()
+                        fig_ph.add_trace(go.Scatter(x=merged.index, y=merged["pH"], mode="lines", name="USGS pH History", line=dict(color="#246fba", width=2)))
+                        fig_ph.add_trace(go.Scatter(x=ph_rows.timestamp, y=ph_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
+                        fig_ph.update_layout(height=380, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=60, b=40))
+                        st.plotly_chart(fig_ph, use_container_width=True, config={"displaylogo": False})
             except Exception as e:
                 st.error(f"Forecast failed: {e}")
         st.stop()
