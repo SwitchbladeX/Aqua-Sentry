@@ -317,6 +317,8 @@ def fetch_usgs(site, days=90, source_choice="Legacy + current (auto)"):
 def pick_newest_series(records):
     parts = []
     for meta in MODEL_VARIABLES.values():
+        if meta["key"] == "salinity":
+            continue
         group = records.loc[records["column"].eq(meta["column"])]
         if group.empty:
             continue
