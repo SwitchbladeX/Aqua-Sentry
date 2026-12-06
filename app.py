@@ -807,7 +807,6 @@ def main():
             st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
 
             st.markdown("### Forecast from this sensor data")
-            st.caption("The app resamples your readings to hourly medians, aligns them with the most recent USGS data for the nearest station, and runs the 24 turbidity models. USGS supplies DO and pH because the sensor does not measure them.")
 
             hourly_sensor = clean.set_index("timestamp").resample("1h").median(numeric_only=True)
             hourly_sensor = hourly_sensor.dropna(subset=["temperature_C"])
@@ -826,19 +825,22 @@ def main():
                     usgs_hourly, _, _ = hourly_history(usgs_raw, "USGS")
 
                 last_sensor = hourly_sensor.index[-1]
-                overlap = usgs_hourly.loc[usgs_hourly.index <= last_sensor].tail(24)
-                if overlap.empty:
-                    st.warning("No overlapping USGS data near the sensor timestamps. Forecast skipped.")
+                
+                merged = pd.DataFrame(index=hourly_sensor.index, columns=VALUE_COLUMNS)
+                
+                usgs_subset = usgs_hourly.loc[usgs_hourly.index <= last_sensor].reindex(merged.index).ffill()
+                for col in ["DO_mgL", "pH", "salinity_PSU"]:
+                    if col in usgs_subset.columns:
+                        merged[col] = usgs_subset[col]
+                
+                merged["temp_C"] = hourly_sensor["temperature_C"]
+                merged["turbidity_NTU"] = hourly_sensor["turbidity_ADC"] / 1000.0
+                
+                merged = merged.dropna(subset=["DO_mgL", "pH"])
+                
+                if merged.empty:
+                    st.warning("USGS did not return DO or pH data. Forecast skipped.")
                 else:
-                    merged = usgs_hourly.copy()
-                    for col in ["temp_C", "turbidity_NTU"]:
-                        if col in merged.columns:
-                            merged[col] = np.nan
-                    for ts, row in hourly_sensor.iterrows():
-                        if ts in merged.index:
-                            merged.at[ts, "temp_C"] = row["temperature_C"]
-                            merged.at[ts, "turbidity_NTU"] = row["turbidity_ADC"] / 1000.0
-
                     signature = asset_signature()
                     assets = load_assets(signature)
                     sources = pd.DataFrame("Sensor", index=merged.index, columns=VALUE_COLUMNS).mask(merged.isna(), "Missing")
