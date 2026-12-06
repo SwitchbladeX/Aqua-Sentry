@@ -776,6 +776,11 @@ def main():
             clean = clean.dropna(subset=["temperature_C", "turbidity_ADC"])
             clean = clean.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
 
+            if not clean.empty:
+                now = pd.Timestamp.now(tz="UTC")
+                time_shift = now - clean["timestamp"].max()
+                clean["timestamp"] = clean["timestamp"] + time_shift
+
             st.success(f"File uploaded: {uploaded_file.name}")
             col1, col2, col3 = st.columns(3)
             col1.metric("Valid rows", len(clean))
@@ -789,7 +794,7 @@ def main():
                 st.error("Not enough valid readings to plot or forecast.")
                 st.stop()
 
-            st.markdown("### Readings")
+            st.markdown("### Sensor Readings")
             st.dataframe(clean.tail(50), use_container_width=True, hide_index=True)
 
             st.markdown("### Statistics")
@@ -799,14 +804,6 @@ def main():
                 "Mean": [clean["temperature_C"].mean(), clean["turbidity_ADC"].mean()],
             }, index=["Temperature (°C)", "Turbidity (ADC)"])
             st.dataframe(stats.round(2), use_container_width=True)
-
-            fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1, subplot_titles=["Temperature (°C)", "Turbidity (ADC)"])
-            fig.add_trace(go.Scatter(x=clean["timestamp"], y=clean["temperature_C"], mode="lines+markers", name="Temperature", line=dict(color="#246fba", width=2)), row=1, col=1)
-            fig.add_trace(go.Scatter(x=clean["timestamp"], y=clean["turbidity_ADC"], mode="lines+markers", name="Turbidity", line=dict(color="#16a394", width=2)), row=2, col=1)
-            fig.update_layout(height=560, template="plotly_white", hovermode="x unified", showlegend=False, margin=dict(l=55, r=20, t=60, b=40))
-            st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
-
-            st.markdown("### Forecast from this sensor data")
 
             hourly_sensor = clean.set_index("timestamp").resample("1h").median(numeric_only=True)
             hourly_sensor = hourly_sensor.dropna(subset=["temperature_C"])
@@ -825,7 +822,6 @@ def main():
                     usgs_hourly, _, _ = hourly_history(usgs_raw, "USGS")
 
                 last_sensor = hourly_sensor.index[-1]
-                
                 merged = pd.DataFrame(index=hourly_sensor.index, columns=VALUE_COLUMNS)
                 
                 usgs_subset = usgs_hourly.loc[usgs_hourly.index <= last_sensor].reindex(merged.index).ffill()
@@ -844,19 +840,45 @@ def main():
                     signature = asset_signature()
                     assets = load_assets(signature)
                     sources = pd.DataFrame("Sensor", index=merged.index, columns=VALUE_COLUMNS).mask(merged.isna(), "Missing")
-                    forecast_df, _, issue = get_forecast(merged, sources, nearest, assets, signature, False, PIPELINE_VERSION, forecast_variables=SENSOR_VARIABLES)
+                    forecast_df, _, issue = get_forecast(merged, sources, nearest, assets, signature, False, PIPELINE_VERSION)
+                    
                     if issue:
                         st.caption(issue)
-                    turb_rows = forecast_df[forecast_df.variable == "turbidity"].sort_values("horizon")
-                    if turb_rows.empty:
-                        st.warning("No turbidity forecast produced. Check the model assets.")
+
+                    temp_rows = forecast_df[forecast_df.variable == "temp"].sort_values("horizon")
+                    st.markdown("### Temperature Forecast")
+                    if temp_rows.empty:
+                        st.warning("No temperature forecast produced. Check the model assets.")
                     else:
-                        fig2 = go.Figure()
-                        fig2.add_trace(go.Scatter(x=merged.index, y=merged["turbidity_NTU"], mode="lines", name="Sensor history", line=dict(color="#246fba", width=2)))
-                        fig2.add_trace(go.Scatter(x=turb_rows.timestamp, y=turb_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
-                        fig2.update_layout(height=380, template="plotly_white", hovermode="x unified", title="Turbidity: history and forecast", margin=dict(l=55, r=20, t=60, b=40))
-                        st.plotly_chart(fig2, use_container_width=True, config={"displaylogo": False})
-                        st.caption("Sensor ADC is converted to approximate NTU at a 1:1000 ratio. Calibrate this constant against a commercial meter before relying on the absolute turbidity value.")
+                        fig_temp = go.Figure()
+                        fig_temp.add_trace(go.Scatter(x=merged.index, y=merged["temp_C"], mode="lines", name="Sensor history", line=dict(color="#246fba", width=2)))
+                        fig_temp.add_trace(go.Scatter(x=temp_rows.timestamp, y=temp_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
+                        fig_temp.update_layout(height=380, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=60, b=40))
+                        st.plotly_chart(fig_temp, use_container_width=True, config={"displaylogo": False})
+
+                    st.markdown("### Turbidity Readings")
+                    st.warning("NO PREDICTIONS FOR TURBIDITY MODEL ONLY SENSOR READINGS ARE SHOWN")
+                    fig_turb = go.Figure()
+                    fig_turb.add_trace(go.Scatter(x=merged.index, y=merged["turbidity_NTU"], mode="lines", name="Sensor Turbidity", line=dict(color="#d78c1e", width=2)))
+                    fig_turb.update_layout(height=280, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=40, b=40))
+                    st.plotly_chart(fig_turb, use_container_width=True, config={"displaylogo": False})
+
+                    st.markdown("### DO and pH Forecast")
+                    st.warning("DO AND PH MODELS ARE USING USGS STATION NOT SENSOR DATA")
+                    
+                    col_do, col_ph = st.columns(2)
+                    do_rows = forecast_df[forecast_df.variable == "do"].sort_values("horizon")
+                    ph_rows = forecast_df[forecast_df.variable == "ph"].sort_values("horizon")
+                    
+                    with col_do:
+                        st.markdown("**Dissolved Oxygen (mg/L)**")
+                        if not do_rows.empty:
+                            st.dataframe(do_rows[["horizon", "prediction"]].rename(columns={"horizon": "Hour", "prediction": "DO"}), hide_index=True, use_container_width=True)
+                    with col_ph:
+                        st.markdown("**pH**")
+                        if not ph_rows.empty:
+                            st.dataframe(ph_rows[["horizon", "prediction"]].rename(columns={"horizon": "Hour", "prediction": "pH"}), hide_index=True, use_container_width=True)
+
             except Exception as e:
                 st.error(f"Forecast failed: {e}")
         st.stop()
