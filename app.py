@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
+import json
 import os
 import re
 import time
@@ -17,6 +19,7 @@ from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import xgboost as xgb
+from supabase import create_client
 
 st.set_page_config(page_title="AquaSentry", layout="wide", initial_sidebar_state="expanded")
 ROOT = Path(__file__).resolve().parent
@@ -145,6 +148,189 @@ def parse_sensor_timestamp(value):
 
     except Exception:
         return pd.NaT
+
+@st.cache_resource(show_spinner=False)
+def get_supabase_client():
+    """Create one server-side Supabase client using Streamlit Secrets."""
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_SECRET_KEY"]
+    return create_client(url, key)
+
+
+def save_sensor_upload(supabase, file_bytes, filename, clean, station_id):
+    """Store the original CSV privately and create its upload metadata row."""
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+
+    existing = (
+        supabase.table("uploads")
+        .select("*")
+        .eq("file_hash", file_hash)
+        .limit(1)
+        .execute()
+    )
+
+    if existing.data:
+        return existing.data[0], True
+
+    storage_path = f"uploads/{file_hash}.csv"
+    supabase.storage.from_("farmer-uploads").upload(
+        storage_path,
+        file_bytes,
+        file_options={"content-type": "text/csv"}
+    )
+
+    upload_record = {
+        "filename": Path(filename).name,
+        "file_hash": file_hash,
+        "row_count": int(len(clean)),
+        "start_time": clean["timestamp"].min().isoformat(),
+        "end_time": clean["timestamp"].max().isoformat(),
+        "station_id": station_id,
+        "storage_path": storage_path,
+        "status": "uploaded",
+        "error_message": None,
+    }
+
+    result = supabase.table("uploads").insert(upload_record).execute()
+    if not result.data:
+        raise RuntimeError("Supabase did not return the new upload record.")
+
+    return result.data[0], False
+
+
+def save_upload_status(supabase, upload_id, status, error_message=None):
+    supabase.table("uploads").update({
+        "status": status,
+        "error_message": error_message,
+    }).eq("id", upload_id).execute()
+
+
+def save_upload_predictions(supabase, upload_id, forecast_df):
+    """Save the forecast exactly as generated so it can be retrieved later."""
+    prediction_records = json.loads(
+        forecast_df.to_json(orient="records", date_format="iso")
+    )
+
+    generated_at = forecast_df.attrs.get("generated_at_utc")
+    prediction_row = {
+        "upload_id": upload_id,
+        "generated_at": generated_at or pd.Timestamp.now(tz="UTC").isoformat(),
+        "pipeline_version": PIPELINE_VERSION,
+        "forecast_data": prediction_records,
+    }
+
+    supabase.table("predictions").upsert(
+        prediction_row,
+        on_conflict="upload_id"
+    ).execute()
+    save_upload_status(supabase, upload_id, "forecasted")
+
+
+def load_saved_predictions(supabase, upload_id):
+    result = (
+        supabase.table("predictions")
+        .select("generated_at,pipeline_version,forecast_data")
+        .eq("upload_id", upload_id)
+        .limit(1)
+        .execute()
+    )
+    return result.data[0] if result.data else None
+
+
+def show_researcher_dashboard(supabase):
+    st.markdown("### Researcher Dashboard")
+    password = st.text_input(
+        "Researcher password",
+        type="password",
+        key="researcher_dashboard_password"
+    )
+    expected_password = st.secrets.get("RESEARCHER_PASSWORD", "")
+    if not expected_password:
+        st.error("Add RESEARCHER_PASSWORD to Streamlit Secrets before using this page.")
+        st.stop()
+    if password != expected_password:
+        st.warning("Enter the researcher password to view private uploads and predictions.")
+        st.stop()
+
+    st.success("Researcher access granted.")
+
+    try:
+        uploads_result = (
+            supabase.table("uploads")
+            .select("*")
+            .order("uploaded_at", desc=True)
+            .execute()
+        )
+        uploads = uploads_result.data or []
+    except Exception as exc:
+        st.error(f"Could not load saved uploads: {exc}")
+        return
+
+    if not uploads:
+        st.info("No ESP32 uploads have been saved yet.")
+        return
+
+    upload_frame = pd.DataFrame(uploads)
+    st.markdown("#### Saved ESP32 uploads")
+    st.dataframe(
+        upload_frame.drop(columns=["file_hash"], errors="ignore"),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    choices = {
+        f"{row.get('filename', 'CSV')} · {row.get('start_time', 'unknown date')} · {row['id']}": row
+        for row in uploads
+    }
+    selected_label = st.selectbox("Open an upload", list(choices))
+    selected = choices[selected_label]
+
+    st.markdown("#### Selected upload")
+    st.write(f"**File:** {selected.get('filename', 'Unknown')}")
+    st.write(f"**Status:** {selected.get('status', 'Unknown')}")
+    st.write(f"**Date range:** {selected.get('start_time')} to {selected.get('end_time')}")
+    st.write(f"**USGS station:** {selected.get('station_id') or 'Not selected'}")
+
+    try:
+        original_csv = supabase.storage.from_("farmer-uploads").download(
+            selected["storage_path"]
+        )
+        st.download_button(
+            "Download original ESP32 CSV",
+            data=original_csv,
+            file_name=selected.get("filename", "aquasentry_sensor.csv"),
+            mime="text/csv",
+            use_container_width=True
+        )
+    except Exception as exc:
+        st.warning(f"Original CSV could not be downloaded: {exc}")
+
+    try:
+        saved = load_saved_predictions(supabase, selected["id"])
+        if saved:
+            st.markdown("#### Saved forecast")
+            st.caption(
+                f"Generated: {saved.get('generated_at')} · "
+                f"Pipeline: {saved.get('pipeline_version')}"
+            )
+            forecast_frame = pd.DataFrame(saved.get("forecast_data") or [])
+            if not forecast_frame.empty:
+                st.dataframe(forecast_frame, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Download saved predictions CSV",
+                    data=forecast_frame.to_csv(index=False).encode("utf-8"),
+                    file_name=f"aquasentry_{selected['id']}_predictions.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
+        else:
+            st.info(
+                "This upload has no saved forecast. It may have been too old "
+                "for a current forecast, or forecasting may have failed."
+            )
+    except Exception as exc:
+        st.error(f"Could not load saved predictions: {exc}")
+
 def format_time(value, tz=None):
     if value is None or pd.isna(value):
         return "Unavailable"
@@ -730,7 +916,7 @@ def main():
     st.markdown(STYLE, unsafe_allow_html=True)
     with st.sidebar:
         st.markdown("### Monitoring station")
-        app_mode = st.radio("Mode", ["Public Forecast", "ESP32 Sensor Upload"])
+        app_mode = st.radio("Mode", ["Public Forecast", "ESP32 Sensor Upload", "Researcher Dashboard"])
         choice = st.selectbox("Select station", list(STATIONS), label_visibility="collapsed")
         config = dict(STATIONS[choice])
         if config["provider"] == "custom":
@@ -750,164 +936,482 @@ def main():
         check_feeds = st.button("Check all five station feeds", use_container_width=True)
     tz = DISPLAY_TZ
     show_brand_banner()
+    if app_mode == "Researcher Dashboard":
+        try:
+            supabase = get_supabase_client()
+        except Exception as exc:
+            st.error(f"Supabase connection failed: {exc}")
+            st.stop()
+        show_researcher_dashboard(supabase)
+        st.stop()
+
     if app_mode == "ESP32 Sensor Upload":
         st.markdown("### Local Sensor Data Upload")
+
+        sensor_password = st.secrets.get("SENSOR_UPLOAD_PASSWORD", "")
+        if not sensor_password:
+            st.error("Add SENSOR_UPLOAD_PASSWORD to Streamlit Secrets before enabling sensor uploads.")
+            st.stop()
+
         password = st.text_input("Enter Sensor Password", type="password")
-        if password != "AquaSentry1234":
+        if password != sensor_password:
             st.warning("Please enter the correct password to access local sensor tools.")
             st.stop()
+
         st.success("Access Granted.")
+
+        try:
+            supabase = get_supabase_client()
+            supabase.table("uploads").select("id").limit(1).execute()
+            supabase.table("predictions").select("id").limit(1).execute()
+        except Exception as exc:
+            st.error(f"Supabase connection failed: {exc}")
+            st.stop()
+
         with st.expander("How to download your data from the ESP32", expanded=True):
             st.markdown("""
-1. **Connect to Wi-Fi:** Open iPhone Settings > Wi-Fi and connect to **Aqua Sentry**.
-2. **Password:** `AquaSentry1234`
+1. **Connect to Wi-Fi:** Open iPhone Settings > Wi-Fi and connect to **AquaSentry**.
+2. **Wi-Fi password:** `AquaSentry1234`
 3. **Warning:** Your iPhone may say "No Internet Connection". This is expected.
 4. **Open Safari:** Go to `http://192.168.4.1`
-5. **Download:** Tap the button on that page to download the CSV.
+5. **Download:** Tap the download button on that page to download the CSV.
 6. **Reconnect:** Switch your iPhone Wi-Fi back to your normal network or cellular data.
-7. **Upload:** Use the button below to upload the CSV you just downloaded.
+7. **Upload:** Use the button below to upload the CSV you downloaded.
             """)
+
         uploaded_file = st.file_uploader("Upload CSV", type=["csv"])
         if uploaded_file is not None:
+            file_bytes = uploaded_file.getvalue()
+
             try:
-                raw_text = uploaded_file.read().decode("utf-8", errors="replace")
+                raw_text = file_bytes.decode("utf-8", errors="replace")
                 df_sensor = pd.read_csv(pd.io.common.StringIO(raw_text))
-            except Exception as e:
-                st.error(f"Could not read file: {e}")
+            except Exception as exc:
+                st.error(f"Could not read file: {exc}")
                 st.stop()
 
-            expected = {"timestamp", "temperature_C", "turbidity_ADC", "turbidity_voltage_V"}
+            expected = {
+                "timestamp",
+                "temperature_C",
+                "turbidity_ADC",
+                "turbidity_voltage_V",
+            }
             if not expected.issubset(df_sensor.columns):
-                st.error(f"Missing columns. Expected {sorted(expected)}. Found {sorted(df_sensor.columns)}.")
+                st.error(
+                    f"Missing columns. Expected {sorted(expected)}. "
+                    f"Found {sorted(df_sensor.columns)}."
+                )
                 st.stop()
 
             parsed = df_sensor["timestamp"].map(parse_sensor_timestamp)
             bad_mask = parsed.isna()
             n_bad = int(bad_mask.sum())
-            n_good = len(df_sensor) - n_bad
-            if n_good == 0:
+
+            if int((~bad_mask).sum()) == 0:
                 st.error(f"All {len(df_sensor)} rows had unparseable timestamps.")
                 st.stop()
 
             clean = df_sensor.loc[~bad_mask].copy()
             clean["timestamp"] = parsed[~bad_mask]
-            clean["temperature_C"] = pd.to_numeric(clean["temperature_C"], errors="coerce")
-            clean["turbidity_ADC"] = pd.to_numeric(clean["turbidity_ADC"], errors="coerce")
-            clean["turbidity_voltage_V"] = pd.to_numeric(clean["turbidity_voltage_V"], errors="coerce")
-            clean = clean.dropna(subset=["temperature_C", "turbidity_ADC"])
-            clean = clean.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+            clean["temperature_C"] = pd.to_numeric(
+                clean["temperature_C"], errors="coerce"
+            )
+            clean["turbidity_ADC"] = pd.to_numeric(
+                clean["turbidity_ADC"], errors="coerce"
+            )
+            clean["turbidity_voltage_V"] = pd.to_numeric(
+                clean["turbidity_voltage_V"], errors="coerce"
+            )
+            clean = clean.dropna(
+                subset=["temperature_C", "turbidity_ADC"]
+            )
+            clean = (
+                clean.sort_values("timestamp")
+                .drop_duplicates(subset=["timestamp"], keep="last")
+                .reset_index(drop=True)
+            )
+
+            if clean.empty:
+                st.error("No valid sensor readings remain after cleaning.")
+                st.stop()
 
             st.success(f"File uploaded: {uploaded_file.name}")
             col1, col2, col3 = st.columns(3)
             col1.metric("Valid rows", len(clean))
-            col2.metric("Rejected rows", n_bad)
-            col3.metric("Date range", f"{clean['timestamp'].min():%b %d} – {clean['timestamp'].max():%b %d}")
+            col2.metric("Rejected timestamp rows", n_bad)
+            col3.metric(
+                "Date range",
+                f"{clean['timestamp'].min():%b %d} – "
+                f"{clean['timestamp'].max():%b %d}"
+            )
 
             if n_bad > 0:
-                st.warning(f"{n_bad} row(s) had invalid timestamps and were excluded. The firmware likely reset to 2000-01-01 with a bad clock.")
-
-            if len(clean) < 2:
-                st.error("Not enough valid readings to plot or forecast.")
-                st.stop()
+                st.warning(
+                    f"{n_bad} row(s) had invalid timestamps and were excluded. "
+                    "Check whether the ESP32 clock was set correctly."
+                )
 
             st.markdown("### Sensor Readings")
             st.dataframe(clean.tail(50), use_container_width=True, hide_index=True)
 
             st.markdown("### Statistics")
-            stats = pd.DataFrame({
-                "Min": [clean["temperature_C"].min(), clean["turbidity_ADC"].min()],
-                "Max": [clean["temperature_C"].max(), clean["turbidity_ADC"].max()],
-                "Mean": [clean["temperature_C"].mean(), clean["turbidity_ADC"].mean()],
-            }, index=["Temperature (°C)", "Turbidity (ADC)"])
+            stats = pd.DataFrame(
+                {
+                    "Min": [
+                        clean["temperature_C"].min(),
+                        clean["turbidity_ADC"].min(),
+                    ],
+                    "Max": [
+                        clean["temperature_C"].max(),
+                        clean["turbidity_ADC"].max(),
+                    ],
+                    "Mean": [
+                        clean["temperature_C"].mean(),
+                        clean["turbidity_ADC"].mean(),
+                    ],
+                },
+                index=["Temperature (°C)", "Turbidity (ADC)"],
+            )
             st.dataframe(stats.round(2), use_container_width=True)
-
-            hourly_sensor = clean.set_index("timestamp").resample("1h").median(numeric_only=True)
-            hourly_sensor = hourly_sensor.dropna(subset=["temperature_C"])
 
             nearest = st.selectbox(
                 "Which USGS station should supply DO and pH?",
                 ["01303152", "01304562"],
-                format_func=lambda s: {"01303152": "West Harbor (01303152)", "01304562": "Peconic River (01304562)"}[s],
+                format_func=lambda station_id: {
+                    "01303152": "West Harbor (01303152)",
+                    "01304562": "Peconic River (01304562)",
+                }[station_id],
                 key="sensor_usgs_source",
             )
 
             try:
-                with st.spinner(f"Loading USGS data from {nearest}..."):
-                    usgs_records, _ = fetch_usgs(nearest, days=14, source_choice=source_choice)
-                    usgs_raw = pick_newest_series(usgs_records)
-                    usgs_hourly, _, _ = hourly_history(usgs_raw, "USGS")
-                last_sensor = hourly_sensor.index[-1]
-                merged = pd.DataFrame(index=hourly_sensor.index, columns=VALUE_COLUMNS)
+                upload_record, is_duplicate = save_sensor_upload(
+                    supabase,
+                    file_bytes,
+                    uploaded_file.name,
+                    clean,
+                    nearest,
+                )
+                upload_id = upload_record["id"]
 
-                for col in ["DO_mgL", "pH", "salinity_PSU"]:
-                    if col in usgs_hourly.columns:
-                        available = usgs_hourly[col].dropna().sort_index()
-                        merged[col] = available.reindex(
-                            merged.index,
-                            method="ffill",
-                            tolerance=pd.Timedelta(hours=3)
+                if is_duplicate:
+                    st.info(
+                        "This exact CSV has already been uploaded. "
+                        "The original upload record was found; it will not be "
+                        "stored again or assigned a new forecast."
+                    )
+                    saved_prediction = load_saved_predictions(supabase, upload_id)
+                    if saved_prediction:
+                        st.markdown("### Previously Saved Forecast")
+                        st.caption(
+                            f"Generated: {saved_prediction.get('generated_at')} · "
+                            f"Pipeline: {saved_prediction.get('pipeline_version')}"
+                        )
+                        saved_frame = pd.DataFrame(
+                            saved_prediction.get("forecast_data") or []
+                        )
+                        if not saved_frame.empty:
+                            st.dataframe(
+                                saved_frame,
+                                use_container_width=True,
+                                hide_index=True
+                            )
+                            st.download_button(
+                                "Download saved predictions CSV",
+                                saved_frame.to_csv(index=False).encode("utf-8"),
+                                file_name=f"aquasentry_{upload_id}_predictions.csv",
+                                mime="text/csv",
+                            )
+                    else:
+                        st.warning(
+                            "This upload exists, but no forecast was saved for it. "
+                            "The app will not silently generate a new forecast "
+                            "from an old upload."
+                        )
+                    st.stop()
+
+                st.success("Original CSV and upload metadata saved to Supabase.")
+
+                if len(clean) < 2:
+                    save_upload_status(
+                        supabase,
+                        upload_id,
+                        "insufficient_readings",
+                        "Fewer than two valid readings were available.",
+                    )
+                    st.warning("Not enough valid readings to plot or forecast.")
+                    st.stop()
+
+                hourly_sensor = (
+                    clean.set_index("timestamp")
+                    .resample("1h")
+                    .median(numeric_only=True)
+                )
+                hourly_sensor = hourly_sensor.dropna(
+                    subset=["temperature_C"]
+                )
+
+                try:
+                    with st.spinner(f"Loading USGS data from {nearest}..."):
+                        usgs_records, _ = fetch_usgs(
+                            nearest,
+                            days=14,
+                            source_choice=source_choice,
+                        )
+                        usgs_raw = pick_newest_series(usgs_records)
+                        usgs_hourly, _, _ = hourly_history(usgs_raw, "USGS")
+
+                    merged = pd.DataFrame(
+                        index=hourly_sensor.index,
+                        columns=VALUE_COLUMNS,
+                    )
+
+                    for col in ["DO_mgL", "pH", "salinity_PSU"]:
+                        if col in usgs_hourly.columns:
+                            available = usgs_hourly[col].dropna().sort_index()
+                            merged[col] = available.reindex(
+                                merged.index,
+                                method="ffill",
+                                tolerance=pd.Timedelta(hours=3),
+                            )
+
+                    merged["temp_C"] = hourly_sensor["temperature_C"]
+                    merged["turbidity_NTU"] = (
+                        hourly_sensor["turbidity_ADC"] / 1000.0
+                    )
+                    merged = merged.dropna(subset=["DO_mgL", "pH"])
+
+                    if merged.empty:
+                        message = (
+                            "USGS did not return DO or pH readings close enough "
+                            "to the sensor timestamps. No forecast was generated."
+                        )
+                        save_upload_status(
+                            supabase,
+                            upload_id,
+                            "forecast_unavailable",
+                            message,
+                        )
+                        st.warning(message)
+                    else:
+                        signature = asset_signature()
+                        assets = load_assets(signature)
+                        sources = pd.DataFrame(
+                            "Sensor",
+                            index=merged.index,
+                            columns=VALUE_COLUMNS,
+                        ).mask(merged.isna(), "Missing")
+
+                        forecast_df, _, issue = get_forecast(
+                            merged,
+                            sources,
+                            nearest,
+                            assets,
+                            signature,
+                            False,
+                            PIPELINE_VERSION,
                         )
 
-                merged["temp_C"] = hourly_sensor["temperature_C"]
-                merged["turbidity_NTU"] = hourly_sensor["turbidity_ADC"] / 1000.0
-                merged = merged.dropna(subset=["DO_mgL", "pH"])
-                
-                
-                if merged.empty:
-                    st.warning("USGS did not return DO or pH data. Forecast skipped.")
-                else:
-                    signature = asset_signature()
-                    assets = load_assets(signature)
-                    sources = pd.DataFrame("Sensor", index=merged.index, columns=VALUE_COLUMNS).mask(merged.isna(), "Missing")
-                    forecast_df, _, issue = get_forecast(merged, sources, nearest, assets, signature, False, PIPELINE_VERSION)
-                    
-                    if issue:
-                        st.caption(issue)
+                        save_upload_predictions(
+                            supabase,
+                            upload_id,
+                            forecast_df,
+                        )
+                        st.success(
+                            "Forecast generated and permanently saved with this upload."
+                        )
 
-                    temp_rows = forecast_df[forecast_df.variable == "temp"].sort_values("horizon")
-                    st.markdown("### Temperature Forecast")
-                    if temp_rows.empty:
-                        st.warning("No temperature forecast produced. Check the model assets.")
-                    else:
-                        fig_temp = go.Figure()
-                        fig_temp.add_trace(go.Scatter(x=merged.index, y=merged["temp_C"], mode="lines", name="Sensor history", line=dict(color="#246fba", width=2)))
-                        fig_temp.add_trace(go.Scatter(x=temp_rows.timestamp, y=temp_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
-                        fig_temp.update_layout(height=380, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=60, b=40))
-                        st.plotly_chart(fig_temp, use_container_width=True, config={"displaylogo": False})
+                        if issue:
+                            st.caption(issue)
 
-                    st.markdown("### Turbidity Readings")
-                    st.warning("NO PREDICTIONS FOR TURBIDITY MODEL ONLY SENSOR READINGS ARE SHOWN")
-                    fig_turb = go.Figure()
-                    fig_turb.add_trace(go.Scatter(x=merged.index, y=merged["turbidity_NTU"], mode="lines", name="Sensor Turbidity", line=dict(color="#d78c1e", width=2)))
-                    fig_turb.update_layout(height=280, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=40, b=40))
-                    st.plotly_chart(fig_turb, use_container_width=True, config={"displaylogo": False})
+                        temp_rows = forecast_df[
+                            forecast_df.variable == "temp"
+                        ].sort_values("horizon")
+                        st.markdown("### Temperature Forecast")
+                        if temp_rows.empty:
+                            st.warning(
+                                "No temperature forecast produced. "
+                                "Check the model assets."
+                            )
+                        else:
+                            fig_temp = go.Figure()
+                            fig_temp.add_trace(
+                                go.Scatter(
+                                    x=merged.index,
+                                    y=merged["temp_C"],
+                                    mode="lines",
+                                    name="Sensor history",
+                                    line=dict(color="#246fba", width=2),
+                                )
+                            )
+                            fig_temp.add_trace(
+                                go.Scatter(
+                                    x=temp_rows.timestamp,
+                                    y=temp_rows.prediction,
+                                    mode="lines+markers",
+                                    name="Forecast",
+                                    line=dict(
+                                        color="#16a394",
+                                        width=2,
+                                        dash="dash",
+                                    ),
+                                )
+                            )
+                            fig_temp.update_layout(
+                                height=380,
+                                template="plotly_white",
+                                hovermode="x unified",
+                                margin=dict(l=55, r=20, t=60, b=40),
+                            )
+                            st.plotly_chart(
+                                fig_temp,
+                                use_container_width=True,
+                                config={"displaylogo": False},
+                            )
 
-                    do_rows = forecast_df[forecast_df.variable == "do"].sort_values("horizon")
-                    st.markdown("### Dissolved Oxygen Forecast")
-                    st.warning("DO MODEL IS USING USGS STATION FOR DO, BUT YOUR SENSOR'S TEMPERATURE")
-                    if do_rows.empty:
-                        st.warning("No DO forecast produced.")
-                    else:
-                        fig_do = go.Figure()
-                        fig_do.add_trace(go.Scatter(x=merged.index, y=merged["DO_mgL"], mode="lines", name="USGS DO History", line=dict(color="#246fba", width=2)))
-                        fig_do.add_trace(go.Scatter(x=do_rows.timestamp, y=do_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
-                        fig_do.update_layout(height=380, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=60, b=40))
-                        st.plotly_chart(fig_do, use_container_width=True, config={"displaylogo": False})
+                        st.markdown("### Turbidity Readings")
+                        st.warning(
+                            "The turbidity model is not being used for predictions. "
+                            "Only sensor readings are shown."
+                        )
+                        fig_turb = go.Figure()
+                        fig_turb.add_trace(
+                            go.Scatter(
+                                x=merged.index,
+                                y=merged["turbidity_NTU"],
+                                mode="lines",
+                                name="Sensor Turbidity",
+                                line=dict(color="#d78c1e", width=2),
+                            )
+                        )
+                        fig_turb.update_layout(
+                            height=280,
+                            template="plotly_white",
+                            hovermode="x unified",
+                            margin=dict(l=55, r=20, t=40, b=40),
+                        )
+                        st.plotly_chart(
+                            fig_turb,
+                            use_container_width=True,
+                            config={"displaylogo": False},
+                        )
 
-                    ph_rows = forecast_df[forecast_df.variable == "ph"].sort_values("horizon")
-                    st.markdown("### pH Forecast")
-                    st.warning("pH MODEL IS USING USGS STATION FOR pH, BUT YOUR SENSOR'S TEMPERATURE")
-                    if ph_rows.empty:
-                        st.warning("No pH forecast produced.")
-                    else:
-                        fig_ph = go.Figure()
-                        fig_ph.add_trace(go.Scatter(x=merged.index, y=merged["pH"], mode="lines", name="USGS pH History", line=dict(color="#246fba", width=2)))
-                        fig_ph.add_trace(go.Scatter(x=ph_rows.timestamp, y=ph_rows.prediction, mode="lines+markers", name="Forecast", line=dict(color="#16a394", width=2, dash="dash")))
-                        fig_ph.update_layout(height=380, template="plotly_white", hovermode="x unified", margin=dict(l=55, r=20, t=60, b=40))
-                        st.plotly_chart(fig_ph, use_container_width=True, config={"displaylogo": False})
-            except Exception as e:
-                st.error(f"Forecast failed: {e}")
+                        do_rows = forecast_df[
+                            forecast_df.variable == "do"
+                        ].sort_values("horizon")
+                        st.markdown("### Dissolved Oxygen Forecast")
+                        st.warning(
+                            "The DO model uses DO from the selected USGS station "
+                            "and temperature from your sensor."
+                        )
+                        if do_rows.empty:
+                            st.warning("No DO forecast produced.")
+                        else:
+                            fig_do = go.Figure()
+                            fig_do.add_trace(
+                                go.Scatter(
+                                    x=merged.index,
+                                    y=merged["DO_mgL"],
+                                    mode="lines",
+                                    name="USGS DO History",
+                                    line=dict(color="#246fba", width=2),
+                                )
+                            )
+                            fig_do.add_trace(
+                                go.Scatter(
+                                    x=do_rows.timestamp,
+                                    y=do_rows.prediction,
+                                    mode="lines+markers",
+                                    name="Forecast",
+                                    line=dict(
+                                        color="#16a394",
+                                        width=2,
+                                        dash="dash",
+                                    ),
+                                )
+                            )
+                            fig_do.update_layout(
+                                height=380,
+                                template="plotly_white",
+                                hovermode="x unified",
+                                margin=dict(l=55, r=20, t=60, b=40),
+                            )
+                            st.plotly_chart(
+                                fig_do,
+                                use_container_width=True,
+                                config={"displaylogo": False},
+                            )
+
+                        ph_rows = forecast_df[
+                            forecast_df.variable == "ph"
+                        ].sort_values("horizon")
+                        st.markdown("### pH Forecast")
+                        st.warning(
+                            "The pH model uses pH from the selected USGS station "
+                            "and temperature from your sensor."
+                        )
+                        if ph_rows.empty:
+                            st.warning("No pH forecast produced.")
+                        else:
+                            fig_ph = go.Figure()
+                            fig_ph.add_trace(
+                                go.Scatter(
+                                    x=merged.index,
+                                    y=merged["pH"],
+                                    mode="lines",
+                                    name="USGS pH History",
+                                    line=dict(color="#246fba", width=2),
+                                )
+                            )
+                            fig_ph.add_trace(
+                                go.Scatter(
+                                    x=ph_rows.timestamp,
+                                    y=ph_rows.prediction,
+                                    mode="lines+markers",
+                                    name="Forecast",
+                                    line=dict(
+                                        color="#16a394",
+                                        width=2,
+                                        dash="dash",
+                                    ),
+                                )
+                            )
+                            fig_ph.update_layout(
+                                height=380,
+                                template="plotly_white",
+                                hovermode="x unified",
+                                margin=dict(l=55, r=20, t=60, b=40),
+                            )
+                            st.plotly_chart(
+                                fig_ph,
+                                use_container_width=True,
+                                config={"displaylogo": False},
+                            )
+
+                except Exception as exc:
+                    error_message = str(exc)
+                    try:
+                        save_upload_status(
+                            supabase,
+                            upload_id,
+                            "forecast_unavailable",
+                            error_message,
+                        )
+                    except Exception:
+                        pass
+                    st.error(f"Forecast unavailable: {error_message}")
+                    st.info(
+                        "The original CSV is still saved. If the readings are "
+                        "older than three hours, the app intentionally does not "
+                        "create a new current forecast."
+                    )
+
+            except Exception as exc:
+                st.error(f"Could not save or process this upload: {exc}")
+                st.stop()
+
         st.stop()
+
     station = config["id"].strip()
     try:
         with st.spinner("Loading station data…"):
