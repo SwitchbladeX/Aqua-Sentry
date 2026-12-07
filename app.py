@@ -836,24 +836,22 @@ def main():
                     usgs_records, _ = fetch_usgs(nearest, days=14, source_choice=source_choice)
                     usgs_raw = pick_newest_series(usgs_records)
                     usgs_hourly, _, _ = hourly_history(usgs_raw, "USGS")
-
                 last_sensor = hourly_sensor.index[-1]
-merged = pd.DataFrame(index=hourly_sensor.index, columns=VALUE_COLUMNS)
+                merged = pd.DataFrame(index=hourly_sensor.index, columns=VALUE_COLUMNS)
 
-for col in ["DO_mgL", "pH", "salinity_PSU"]:
-    if col in usgs_hourly.columns:
-        available = usgs_hourly[col].dropna().sort_index()
+                for col in ["DO_mgL", "pH", "salinity_PSU"]:
+                    if col in usgs_hourly.columns:
+                        available = usgs_hourly[col].dropna().sort_index()
+                        merged[col] = available.reindex(
+                            merged.index,
+                            method="ffill",
+                            tolerance=pd.Timedelta(hours=3)
+                        )
 
-        merged[col] = available.reindex(
-            merged.index,
-            method="ffill",
-            tolerance=pd.Timedelta(hours=3)
-        )
-
-merged["temp_C"] = hourly_sensor["temperature_C"]
-merged["turbidity_NTU"] = hourly_sensor["turbidity_ADC"] / 1000.0
-
-merged = merged.dropna(subset=["DO_mgL", "pH"])
+                merged["temp_C"] = hourly_sensor["temperature_C"]
+                merged["turbidity_NTU"] = hourly_sensor["turbidity_ADC"] / 1000.0
+                merged = merged.dropna(subset=["DO_mgL", "pH"])
+                
                 
                 if merged.empty:
                     st.warning("USGS did not return DO or pH data. Forecast skipped.")
