@@ -5,3 +5,4 @@ xgboost
 plotly
 requests
 scikit-learn>=1.3
+supabase
