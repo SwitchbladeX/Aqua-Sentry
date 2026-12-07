@@ -113,6 +113,7 @@ html,body,.stApp,.stApp input,.stApp button,.stApp select {font-family:'DM Sans'
 """
 
 DISPLAY_TZ = "UTC"
+SENSOR_TIMEZONE = "America/New_York"
 STATION_TIMEZONES = {
     "02110701": "America/New_York",
     "08068500": "America/Chicago",
@@ -125,6 +126,25 @@ TIMEZONE_OPTIONS = [
     "America/Denver", "America/Los_Angeles", "Europe/London", "Europe/Paris",
     "Asia/Kolkata", "Asia/Tokyo", "Australia/Sydney",
 ]
+def parse_sensor_timestamp(value):
+    try:
+        timestamp = pd.Timestamp(value)
+
+        if pd.isna(timestamp):
+            return pd.NaT
+
+        # ESP32 timestamps have no timezone, so interpret them as Eastern time.
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.tz_localize(
+                SENSOR_TIMEZONE,
+                ambiguous="NaT",
+                nonexistent="NaT"
+            )
+
+        return timestamp.tz_convert("UTC")
+
+    except Exception:
+        return pd.NaT
 def format_time(value, tz=None):
     if value is None or pd.isna(value):
         return "Unavailable"
@@ -132,7 +152,6 @@ def format_time(value, tz=None):
     if timestamp.tzinfo is None:
         timestamp = timestamp.tz_localize("UTC")
     return timestamp.tz_convert(tz or DISPLAY_TZ).strftime("%Y-%m-%d %H:%M:%S %Z (UTC%z)")
-
 
 def display_frame(frame, tz=None):
     frame = frame.copy()
@@ -762,7 +781,7 @@ def main():
                 st.error(f"Missing columns. Expected {sorted(expected)}. Found {sorted(df_sensor.columns)}.")
                 st.stop()
 
-            parsed = pd.to_datetime(df_sensor["timestamp"], errors="coerce", utc=True)
+            parsed = df_sensor["timestamp"].map(parse_sensor_timestamp)
             bad_mask = parsed.isna()
             n_bad = int(bad_mask.sum())
             n_good = len(df_sensor) - n_bad
@@ -777,11 +796,6 @@ def main():
             clean["turbidity_voltage_V"] = pd.to_numeric(clean["turbidity_voltage_V"], errors="coerce")
             clean = clean.dropna(subset=["temperature_C", "turbidity_ADC"])
             clean = clean.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
-
-            if not clean.empty:
-                now = pd.Timestamp.now(tz="UTC")
-                time_shift = now - clean["timestamp"].max()
-                clean["timestamp"] = clean["timestamp"] + time_shift
 
             st.success(f"File uploaded: {uploaded_file.name}")
             col1, col2, col3 = st.columns(3)
