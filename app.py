@@ -935,7 +935,7 @@ def main():
             source_choice = st.selectbox("USGS data source", ["Legacy + current (auto)", "Current only"], key="aquasentry_usgs_source", help="Legacy API shuts down 2027-02-22.")
         check_feeds = st.button("Check all five station feeds", use_container_width=True)
     tz = DISPLAY_TZ
-    show_brand_banner()
+    #show_brand_banner()
     if app_mode == "Researcher Dashboard":
         try:
             supabase = get_supabase_client()
